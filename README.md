@@ -16,13 +16,29 @@ Perintah dikirim ke pane tmux dan outputnya dibaca lewat `capture-pane`; tidak a
 - **Aman secara desain**: tanpa shell di sisi server, input divalidasi, tanpa password SSH (lihat [Keamanan](#keamanan)).
 
 ## Mulai cepat
+
+**1. Install psmux** (Windows — pilih salah satu):
+```powershell
+winget install psmux          # direkomendasikan
+# atau: scoop install psmux / choco install psmux / cargo install psmux
 ```
-git clone <url-repo-anda> mcp-tmux-terminal
+Linux/macOS: pastikan `tmux` ada di PATH (`apt install tmux` / `brew install tmux`).
+
+**2. Clone dan install dependensi:**
+```
+git clone https://github.com/PutraAdiJaya/mcp-tmux-terminal.git
 cd mcp-tmux-terminal
 npm install
+```
+
+**3. Daftarkan ke Claude Code** (pakai path Node absolut):
+```
 claude mcp add tmux-terminal --scope user -- node "/path/ke/mcp-tmux-terminal/server.mjs"
 ```
-Lalu minta Claude: *"jalankan `hostname` lewat tmux_run"*. Detail dan opsi lain ada di [Instalasi](#instalasi).
+
+**4. Verifikasi:** jalankan `claude mcp get tmux-terminal` — harus `Connected`. Lalu minta Claude: *"jalankan `hostname` lewat tmux_run"*.
+
+Detail dan opsi lain ada di [Instalasi](#instalasi).
 
 Author: 𝒲𝒾𝒿𝒶𝓎𝒶𝒹𝒾 𝒮𝒶𝓅𝓊𝓉𝓇𝒶 · Lisensi: MIT
 
@@ -122,13 +138,24 @@ Jadi MCP ini dipilih karena **sesi persisten, kontrol dan audit, serta output ya
 Skrip keluar dengan kode 0 hanya bila jalur MCP mempertahankan state dan jalur langsung tidak.
 
 ## Instalasi
+
+### Prasyarat
+
+**Windows:** install [psmux](https://github.com/psmux/psmux) terlebih dahulu — tmux native untuk Windows tanpa WSL:
+```powershell
+winget install psmux
 ```
-git clone <url-repo-anda> mcp-tmux-terminal
+Atau pakai Scoop / Chocolatey / Cargo — lihat [halaman psmux](https://github.com/psmux/psmux) untuk opsi lain.
+
+**Linux/macOS:** install tmux lewat package manager (`apt install tmux` / `brew install tmux`).
+
+### Clone dan install
+```
+git clone https://github.com/PutraAdiJaya/mcp-tmux-terminal.git
 cd mcp-tmux-terminal
 npm install
 npm run check        # cek sintaksis
 ```
-Ganti `<url-repo-anda>` dengan URL repositori tempat proyek ini dipublikasikan.
 
 ### Daftarkan ke Claude Code
 Gunakan **path Node absolut** agar tidak terpengaruh pergantian versi nvm
@@ -225,14 +252,15 @@ Tes memakai sesi acak berawalan `mcp-e2e-` dan membersihkannya sendiri. Perintah
 | Perintah di `tmux_run` malah tercetak literal (bukan dieksekusi) saat `shell="bash"` | Pane sesi itu sebenarnya masih shell Windows biasa, bukan bash/WSL | Pakai `shell="wsl"` pada sesi baru (auto masuk WSL), atau masuk WSL manual dulu — lihat catatan `shell="wsl"` di bagian [Tools](#tools) |
 | Hasil `tmux_run` kacau (spasi/kutip hilang) saat memanggil `wsl.exe -e bash -lc '...'` dari dalam `command` | Kutip berlapis: PowerShell → `wsl.exe bash -lc` → `ssh "..."`, tiap lapis parsing ulang quoting | Hindari membungkus shell di dalam `command`; pakai `shell="wsl"` (atau `tmux_ssh_connect`) supaya `tmux_run` mengirim perintah langsung ke bash tanpa lapisan tambahan, atau tulis perintah panjang ke file skrip lalu jalankan filenya |
 
+## Distribusi
+
+- **Git**: `git clone https://github.com/PutraAdiJaya/mcp-tmux-terminal.git`, lalu `npm install`.
+- **npm**: field `files` membatasi paket ke `server.mjs`, `format.mjs`, `README.md`, `LICENSE` (folder `test/` tidak ikut). Setelah `npm install -g`, perintah `mcp-tmux-terminal` tersedia (`server.mjs` sudah memakai shebang `#!/usr/bin/env node`). Untuk Claude Code di Windows tetap disarankan path Node absolut seperti contoh di atas, supaya tidak bergantung pada versi Node yang aktif.
+- **Salin langsung**: salin folder lalu `npm install` di tujuan.
+
 ## Berkontribusi
 Issue dan pull request dipersilakan. Sebelum mengirim perubahan, jalankan `npm run check` dan `npm test`
 (`npm test` butuh tmux/psmux dan ditujukan untuk Windows).
 
 ## Lisensi
 [MIT](LICENSE) © 𝒲𝒾𝒿𝒶𝓎𝒶𝒹𝒾 𝒮𝒶𝓅𝓊𝓉𝓇𝒶
-
-## Distribusi
-- **Git**: commit semua file di struktur di atas; jangan commit `node_modules/`.
-- **npm**: field `files` membatasi paket ke `server.mjs`, `format.mjs`, `README.md`, `LICENSE` (folder `test/` tidak ikut). Setelah `npm install -g`, perintah `mcp-tmux-terminal` tersedia (`server.mjs` sudah memakai shebang `#!/usr/bin/env node`). Untuk Claude Code di Windows tetap disarankan path Node absolut seperti contoh di atas, supaya tidak bergantung pada versi Node yang aktif.
-- **Salin langsung**: salin folder lalu `npm install` di tujuan.
