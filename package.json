@@ -1,0 +1,40 @@
+{
+  "name": "mcp-tmux-terminal",
+  "version": "2.0.0",
+  "description": "MCP server yang memaksa semua aksi terminal/SSH berjalan di dalam tmux (psmux/tmux di Windows), dengan output hemat token.",
+  "main": "server.mjs",
+  "bin": {
+    "mcp-tmux-terminal": "server.mjs"
+  },
+  "files": [
+    "server.mjs",
+    "format.mjs",
+    "README.md",
+    "LICENSE"
+  ],
+  "scripts": {
+    "start": "node server.mjs",
+    "check": "node --check server.mjs && node --check format.mjs",
+    "test": "node test/e2e.mjs",
+    "bench": "node test/bench.mjs",
+    "perf": "node test/perf.mjs"
+  },
+  "keywords": [
+    "mcp",
+    "tmux",
+    "psmux",
+    "ssh",
+    "terminal",
+    "claude-code"
+  ],
+  "author": "𝒲𝒾𝒿𝒶𝓎𝒶𝒹𝒾 𝒮𝒶𝓅𝓊𝓉𝓇𝒶",
+  "license": "MIT",
+  "type": "commonjs",
+  "engines": {
+    "node": ">=18"
+  },
+  "dependencies": {
+    "@modelcontextprotocol/sdk": "^1.32.2",
+    "zod": "^4.6.7"
+  }
+}
