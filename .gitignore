@@ -1,4 +1,15 @@
+# dependencies
 node_modules/
+
+# logs
 *.log
+
+# personal / IDE tooling
 .specstory/
+.putra/
+
+# AI agent instructions (internal tooling)
 AGENTS.md
+
+# lock file (this is a library/tool, not an app)
+package-lock.json
