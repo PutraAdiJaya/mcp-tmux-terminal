@@ -5,7 +5,7 @@
 import { McpServer } from "@modelcontextprotocol/sdk/server/mcp.js";
 import { StdioServerTransport } from "@modelcontextprotocol/sdk/server/stdio.js";
 import { z } from "zod";
-import { execFile } from "node:child_process";
+import { execFile, execFileSync } from "node:child_process";
 import { mkdirSync } from "node:fs";
 import { homedir } from "node:os";
 import { join } from "node:path";
@@ -13,6 +13,19 @@ import { randomBytes } from "node:crypto";
 import { fmt, renderRun } from "./format.mjs";
 
 const TMUX = process.env.TMUX_BIN || "tmux";
+
+// Deteksi keberadaan binary tmux/psmux saat startup.
+try {
+  execFileSync(TMUX, ["-V"], { windowsHide: true, timeout: 3000 });
+} catch {
+  process.stderr.write(
+    `[mcp-tmux-terminal] ERROR: '${TMUX}' tidak ditemukan atau tidak bisa dijalankan.\n` +
+    `  Windows : install psmux -> https://github.com/nicowillis/psmux, pastikan ada di PATH,\n` +
+    `            atau set env TMUX_BIN ke path lengkap binary-nya.\n` +
+    `  Linux/macOS: install tmux lewat package manager (apt install tmux / brew install tmux).\n`
+  );
+  process.exit(1);
+}
 const PREFIX = "mcp-"; // kill hanya boleh pada sesi ber-prefix ini
 const LOG_DIR = process.env.MCP_TMUX_LOG_DIR || join(homedir(), ".mcp-tmux-terminal");
 const LOG_FILE = join(LOG_DIR, "audit.jsonl");
@@ -160,7 +173,7 @@ const text = (s) => ({ content: [{ type: "text", text: s }] });
 const fail = (msg) => ({ isError: true, content: [{ type: "text", text: msg }] });
 
 // ---------- server ----------
-const server = new McpServer({ name: "tmux-terminal", version: "2.1.0" });
+const server = new McpServer({ name: "tmux-terminal", version: "2.1.1" });
 
 server.registerTool(
   "tmux_run",

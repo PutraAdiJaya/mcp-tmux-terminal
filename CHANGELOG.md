@@ -5,6 +5,13 @@ Format follows [Keep a Changelog](https://keepachangelog.com/en/1.1.0/).
 
 ---
 
+## [2.1.1] - 2025-07-14
+
+### Added
+- Startup binary check: server now verifies that `tmux` (or `TMUX_BIN`) is executable when it starts. If the binary is missing or fails, it prints a clear error message with install instructions for Windows (psmux), Linux, and macOS, then exits with code 1 — instead of silently failing on the first tool call.
+
+---
+
 ## [2.1.0] - 2026-12-17
 
 ### Added
