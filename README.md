@@ -50,7 +50,7 @@ Author: 𝒲𝒾𝒿𝒶𝓎𝒶𝒹𝒾 𝒮𝒶𝓅𝓊𝓉𝓇𝒶 · Lisensi
 ## Struktur kode
 ```
 mcp-tmux-terminal/
-├─ server.mjs        # server MCP: tmux primitives + 7 tool
+├─ server.mjs        # server MCP: tmux primitives + 8 tool
 ├─ format.mjs        # pembersih/pemotong output (inti hemat token)
 ├─ package.json      # metadata, bin, engines, script
 ├─ package-lock.json
@@ -62,7 +62,7 @@ mcp-tmux-terminal/
    ├─ bench.mjs      # benchmark penghematan token
    └─ perf.mjs       # validasi performa: pakai MCP vs tanpa MCP
 ```
-- **`server.mjs`**: `execFile` tanpa shell (anti-injection), `ensureSession`, `capture`, `sendText`, lalu tool: `tmux_run`, `tmux_ssh_connect`, `tmux_send_keys`, `tmux_read`, `tmux_list_sessions`, `tmux_new_session`, `tmux_kill_session`.
+- **`server.mjs`**: `execFile` tanpa shell (anti-injection), `ensureSession` (dengan kuota + idle cleanup otomatis), `capture`, `sendText`, lalu tool: `tmux_run`, `tmux_ssh_connect`, `tmux_send_keys`, `tmux_read`, `tmux_list_sessions`, `tmux_new_session`, `tmux_kill_session`, `tmux_cleanup`.
 - **`format.mjs`**: `clean` (buang ANSI, spasi akhir, baris kosong beruntun, penanda internal; baris identik jadi `(xN)`), `squeeze` (potong tengah: 20% awal + 80% akhir), `renderRun` (bentuk respons akhir `tmux_run`). Dipakai bersama oleh server dan benchmark, jadi angka benchmark berasal dari kode yang sama dengan produksi.
 
 Cara `tmux_run` mendeteksi selesai: perintah dibungkus penanda unik per eksekusi (`BEG_<id>` dan `END_<id>_<exit>`),
@@ -77,6 +77,7 @@ lalu pane dibaca berkala sampai penanda akhir muncul. Penanda dirakit dari poton
 | `tmux_read` | Baca scrollback | N baris terakhir (default 40) |
 | `tmux_list_sessions` | Daftar sesi | Nama per baris, `*` = dikelola MCP |
 | `tmux_new_session` / `tmux_kill_session` | Buat / tutup sesi | `created:` / `killed:` |
+| `tmux_cleanup` | Kill semua sesi MCP yang idle | Ringkasan sesi yang dihapus / dipertahankan |
 
 Parameter `tmux_run`: `command`, `session` (default `main`), `shell` (`powershell` lokal; `bash` bila pane sudah bash,
 misalnya lewat `tmux_ssh_connect`; `wsl` untuk WSL lokal — pada sesi yang baru dibuat, `tmux_run` otomatis
@@ -235,7 +236,14 @@ pemotongan, **sesi bertahan antar proses MCP** (env dan cwd), list, kill terveri
 Tes memakai sesi acak berawalan `mcp-e2e-` dan membersihkannya sendiri. Perintah uji berupa PowerShell, jadi `e2e` ditujukan untuk Windows.
 
 ## Environment opsional
-`TMUX_BIN` (path biner tmux), `MCP_TMUX_LOG_DIR` (folder audit log).
+| Variabel | Default | Keterangan |
+|---|---|---|
+| `TMUX_BIN` | `tmux` | Path ke biner tmux/psmux |
+| `MCP_TMUX_LOG_DIR` | `~/.mcp-tmux-terminal` | Folder audit log |
+| `MCP_MAX_SESSIONS` | `20` | Batas maksimum sesi `mcp-` yang boleh hidup bersamaan. Pembuatan sesi baru ditolak bila kuota penuh (setelah cleanup idle). Set lebih kecil untuk lingkungan ketat, `0` tidak valid (minimum 1). |
+| `MCP_IDLE_MINUTES` | `60` | Sesi `mcp-` yang tidak aktif lebih dari nilai ini (menit) di-kill otomatis saat sesi baru mau dibuat. Set `0` untuk menonaktifkan idle-cleanup otomatis (cleanup manual tetap bisa via `tmux_cleanup`). |
+| `MCP_DEFAULT_TIMEOUT_SEC` | `120` | Default `timeout_sec` untuk `tmux_run`. Naikkan untuk perintah lama (build, download, install). Batas tetap 1–3600, bisa di-override per panggilan. |
+| `MCP_TMUX_EXEC_TIMEOUT_MS` | `60000` | Timeout (ms) untuk setiap eksekusi binary tmux (`capture-pane`, `send-keys`, dll). Naikkan bila psmux lambat startup di mesin Anda (umumnya karena antivirus). Rentang 5000–120000. |
 
 ## Pemecahan masalah
 | Gejala | Penyebab umum | Solusi |
@@ -243,7 +251,8 @@ Tes memakai sesi acak berawalan `mcp-e2e-` dan membersihkannya sendiri. Perintah
 | Server `Failed`/diam lalu timeout | Node < 18 atau versi nvm berganti | Pakai path Node absolut (>= 18) saat `claude mcp add` |
 | `tmux: command not found` / spawn error | `tmux` tidak ada di PATH | Pasang psmux/tmux, atau set `TMUX_BIN` |
 | `tmux_run` selalu `[timeout]` | `shell` tidak cocok dengan isi sesi | Pakai `powershell` untuk sesi lokal Windows, `bash` untuk SSH/WSL |
-| `[timeout ...]` padahal perintah selesai | Pane masih menjalankan proses lama | Kirim `C-c` lewat `tmux_send_keys`, lalu ulangi |
+| `[timeout]` pada perintah lama (build/install) | Default 120 dtk tidak cukup | Naikkan `timeout_sec` per panggilan, atau set `MCP_DEFAULT_TIMEOUT_SEC` lebih besar |
+| `[timeout ...]` padahal perintah selesai | psmux lambat startup (antivirus) | Naikkan `MCP_TMUX_EXEC_TIMEOUT_MS` (default 60000); coba `MCP_TMUX_EXEC_TIMEOUT_MS=90000` |
 | `not ready:` pada `tmux_ssh_connect` | Menunggu passphrase/konfirmasi host key | Jawab lewat `tmux_send_keys`, cek dengan `tmux_read` |
 | Sesi tidak bisa di-kill | Sesi bukan berawalan `mcp-` | Hanya sesi yang dikelola MCP yang boleh di-kill |
 | `tmux_ssh_connect` gagal: `Could not resolve hostname` | `host` memakai alias dari `~/.ssh/config` yang tidak dibaca (mis. beda `HOME`/profil) | Pakai IP + `user` + `identity_file` eksplisit, atau cek `~/.ssh/config` ada di `%USERPROFILE%\.ssh\config` |

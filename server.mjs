@@ -6,7 +6,7 @@ import { McpServer } from "@modelcontextprotocol/sdk/server/mcp.js";
 import { StdioServerTransport } from "@modelcontextprotocol/sdk/server/stdio.js";
 import { z } from "zod";
 import { execFile } from "node:child_process";
-import { appendFileSync, mkdirSync } from "node:fs";
+import { mkdirSync } from "node:fs";
 import { homedir } from "node:os";
 import { join } from "node:path";
 import { randomBytes } from "node:crypto";
@@ -16,16 +16,38 @@ const TMUX = process.env.TMUX_BIN || "tmux";
 const PREFIX = "mcp-"; // kill hanya boleh pada sesi ber-prefix ini
 const LOG_DIR = process.env.MCP_TMUX_LOG_DIR || join(homedir(), ".mcp-tmux-terminal");
 const LOG_FILE = join(LOG_DIR, "audit.jsonl");
+const MAX_SESSIONS = Math.max(1, parseInt(process.env.MCP_MAX_SESSIONS ?? "20", 10));
+const IDLE_MINUTES = Math.max(0, parseInt(process.env.MCP_IDLE_MINUTES ?? "60", 10));
+const DEFAULT_TIMEOUT_SEC = Math.min(3600, Math.max(1, parseInt(process.env.MCP_DEFAULT_TIMEOUT_SEC ?? "120", 10)));
+const TMUX_EXEC_TIMEOUT_MS = Math.min(120000, Math.max(5000, parseInt(process.env.MCP_TMUX_EXEC_TIMEOUT_MS ?? "60000", 10)));
 try { mkdirSync(LOG_DIR, { recursive: true }); } catch {}
 
+// Audit async: tulis ke antrian dan flush tanpa blokir event loop.
+let _auditQueue = "";
+let _auditTimer = null;
+const _flushAudit = () => {
+  if (!_auditQueue) return;
+  const chunk = _auditQueue;
+  _auditQueue = "";
+  _auditTimer = null;
+  import("node:fs").then(({ appendFile }) => appendFile(LOG_FILE, chunk, () => {}));
+};
 const audit = (tool, data) => {
-  try { appendFileSync(LOG_FILE, JSON.stringify({ t: new Date().toISOString(), tool, ...data }) + "\n"); } catch {}
+  try {
+    _auditQueue += JSON.stringify({ t: new Date().toISOString(), tool, ...data }) + "\n";
+    if (!_auditTimer) _auditTimer = setImmediate(_flushAudit);
+  } catch {}
 };
 
 // ---------- tmux primitives (execFile tanpa shell => tidak ada injection lewat argumen) ----------
+// Perintah kontrol (has-session, send-keys, kill-session, new-session) tidak butuh buffer besar.
+// Hanya capture-pane yang perlu 32 MB karena bisa bawa ribuan baris output.
+const CTRL_BUF = 64 * 1024;        // 64 KB untuk perintah kontrol
+const CAP_BUF  = 32 * 1024 * 1024; // 32 MB untuk capture-pane
 const tmux = (args, { allowFail = false } = {}) =>
   new Promise((resolve, reject) => {
-    execFile(TMUX, args, { windowsHide: true, maxBuffer: 32 * 1024 * 1024, timeout: 30000 }, (err, stdout, stderr) => {
+    const maxBuffer = args[0] === "capture-pane" ? CAP_BUF : CTRL_BUF;
+    execFile(TMUX, args, { windowsHide: true, maxBuffer, timeout: TMUX_EXEC_TIMEOUT_MS }, (err, stdout, stderr) => {
       if (err && !allowFail) return reject(new Error(`tmux ${args.join(" ")} gagal: ${(stderr || err.message).trim()}`));
       resolve({ code: err ? (err.code ?? 1) : 0, stdout: stdout ?? "", stderr: stderr ?? "" });
     });
@@ -36,8 +58,85 @@ const sname = (n) => (n.startsWith(PREFIX) ? n : PREFIX + n);
 const nameSchema = z.string().regex(/^[A-Za-z0-9_.-]{1,40}$/);
 const hasSession = async (s) => (await tmux(["has-session", "-t", `=${s}`], { allowFail: true })).code === 0;
 
+// Kembalikan array { name, activitySec } untuk semua sesi ber-prefix MCP.
+// activitySec = detik sejak aktivitas terakhir (dari #{session_activity} epoch tmux).
+async function listMcpSessions() {
+  const r = await tmux(
+    ["list-sessions", "-F", "#{session_name}|#{session_activity}"],
+    { allowFail: true }
+  );
+  if (!r.stdout.trim()) return [];
+  const now = Math.floor(Date.now() / 1000);
+  return r.stdout
+    .split("\n")
+    .map((l) => l.replace(/\r/g, "").trim())
+    .filter(Boolean)
+    .map((l) => {
+      const [name, actStr] = l.split("|");
+      const act = parseInt(actStr ?? "0", 10);
+      // act === 0 berarti tmux tidak melaporkan activity (psmux lama / server baru).
+      // Perlakukan sebagai idle sangat lama (7 hari) agar cleanup tetap bisa menjangkaunya.
+      const activitySec = isNaN(act) || act === 0 ? 7 * 24 * 3600 : now - act;
+      return { name, activitySec };
+    })
+    .filter(({ name }) => name.startsWith(PREFIX));
+}
+
+// Kill satu sesi by name (workaround psmux: coba '=' prefix lalu nama polos).
+async function killSessionByName(s) {
+  for (const target of [`=${s}`, s]) {
+    await tmux(["kill-session", "-t", target], { allowFail: true });
+    if (!(await hasSession(s))) return true;
+  }
+  return false;
+}
+
+// Hapus sesi MCP yang idle > IDLE_MINUTES. Kembalikan daftar nama yang berhasil di-kill.
+async function cleanupIdleSessions() {
+  if (IDLE_MINUTES === 0) return []; // fitur dimatikan
+  const sessions = await listMcpSessions();
+  const idleThresholdSec = IDLE_MINUTES * 60;
+  const killed = [];
+  for (const { name, activitySec } of sessions) {
+    if (activitySec > idleThresholdSec) {
+      const ok = await killSessionByName(name);
+      if (ok) killed.push(name);
+    }
+  }
+  return killed;
+}
+
 async function ensureSession(s, cwd) {
-  if (await hasSession(s)) return false;
+  // Satu call list-sessions menggantikan has-session + list-sessions terpisah (hemat 1 round trip).
+  const existing = await listMcpSessions();
+  const alreadyExists = existing.some(({ name }) => name === s);
+  if (alreadyExists) return false;
+
+  // Cleanup idle dulu sebelum menghitung kuota.
+  // Jalankan di background (tidak await) agar tidak memperlambat pembuatan sesi.
+  // Kuota dihitung dari snapshot yang ada sekarang; cleanup hanya berdampak ke panggilan berikutnya.
+  const idleThresholdSec = IDLE_MINUTES * 60;
+  if (IDLE_MINUTES > 0) {
+    const toKill = existing.filter(({ activitySec }) => activitySec > idleThresholdSec);
+    // Paralel — semua kill jalan bersamaan.
+    Promise.all(toKill.map(({ name }) => killSessionByName(name))).catch(() => {});
+    // Kuota dihitung sesudah cleanup yang diperkirakan.
+    const afterCleanup = existing.length - toKill.length;
+    if (afterCleanup >= MAX_SESSIONS) {
+      const names = existing.filter(({ activitySec }) => activitySec <= idleThresholdSec).map((x) => x.name).join(", ");
+      throw new Error(
+        `Batas sesi MCP tercapai (${MAX_SESSIONS}). Sesi aktif: ${names}. ` +
+        `Kill sesi yang tidak dipakai lewat tmux_kill_session atau tmux_cleanup.`
+      );
+    }
+  } else if (existing.length >= MAX_SESSIONS) {
+    const names = existing.map((x) => x.name).join(", ");
+    throw new Error(
+      `Batas sesi MCP tercapai (${MAX_SESSIONS}). Sesi aktif: ${names}. ` +
+      `Kill sesi yang tidak dipakai lewat tmux_kill_session atau tmux_cleanup.`
+    );
+  }
+
   const args = ["new-session", "-d", "-s", s, "-x", "220", "-y", "50"];
   if (cwd) args.push("-c", cwd);
   await tmux(args);
@@ -49,7 +148,6 @@ async function capture(s, lines = 5000) {
   const r = await tmux(["capture-pane", "-t", s, "-p", "-J", "-S", `-${lines}`]);
   return r.stdout.replace(/\r/g, "").replace(/[ \t]+$/gm, "");
 }
-
 async function sendText(s, text, enter = true) {
   const parts = text.split("\n");
   for (let i = 0; i < parts.length; i++) {
@@ -62,7 +160,7 @@ const text = (s) => ({ content: [{ type: "text", text: s }] });
 const fail = (msg) => ({ isError: true, content: [{ type: "text", text: msg }] });
 
 // ---------- server ----------
-const server = new McpServer({ name: "tmux-terminal", version: "2.0.0" });
+const server = new McpServer({ name: "tmux-terminal", version: "2.1.0" });
 
 server.registerTool(
   "tmux_run",
@@ -75,7 +173,7 @@ server.registerTool(
       session: nameSchema.default("main"),
       shell: z.enum(["powershell", "bash", "wsl"]).default("powershell"),
       cwd: z.string().optional(),
-      timeout_sec: z.number().int().min(1).max(3600).default(60),
+      timeout_sec: z.number().int().min(1).max(3600).default(DEFAULT_TIMEOUT_SEC),
       max_chars: z.number().int().min(300).max(100000).default(6000),
     },
   },
@@ -83,7 +181,12 @@ server.registerTool(
     const s = sname(session);
     const id = randomBytes(4).toString("hex");
     audit("tmux_run", { session: s, shell, command });
-    const created = await ensureSession(s, cwd);
+    let created;
+    try {
+      created = await ensureSession(s, cwd);
+    } catch (e) {
+      return fail(e.message);
+    }
     if (shell === "wsl" && created) {
       // Sesi baru: pane masih shell default Windows. Masuk WSL dulu sebelum mengirim perintah.
       await sendText(s, "wsl.exe");
@@ -99,12 +202,20 @@ printf '__MCP_%s_%s\\n' END_${id} "$?"`;
     const begRe = new RegExp(`^__MCP_BEG_${id}$`, "m");
     const endRe = new RegExp(`^__MCP_END_${id}_(-?\\d+)$`, "m");
     const deadline = Date.now() + timeout_sec * 1000;
-    let screen = "";
+    // Polling adaptif: mulai cepat (100ms) untuk perintah pendek,
+    // naik bertahap ke 500ms setelah 2 detik — hemat round trips tanpa perlu tunggu lama.
+    let pollMs = 100;
+    const pollStart = Date.now();
     while (Date.now() < deadline) {
-      await sleep(300);
-      screen = await capture(s);
-      if (endRe.test(screen)) break;
+      await sleep(pollMs);
+      // Selama polling, hanya ambil 80 baris terakhir — cukup untuk mendeteksi penanda END.
+      const probe = await capture(s, 80);
+      if (endRe.test(probe)) { break; }
+      // Naikkan interval setelah 2 detik, maksimum 500ms.
+      if (Date.now() - pollStart > 2000 && pollMs < 500) pollMs = 500;
     }
+    // Ambil scrollback penuh hanya sekali, setelah penanda ditemukan (atau timeout).
+    const screen = await capture(s);
     const m = endRe.exec(screen);
     const b = begRe.exec(screen);
     let out = screen;
@@ -134,15 +245,18 @@ server.registerTool(
   async ({ host, session, user, port, identity_file, jump_host, extra_options, wait_sec }) => {
     const s = sname(session ?? `ssh-${host.replace(/[^A-Za-z0-9_.-]/g, "_")}`.slice(0, 40));
     if (await hasSession(s)) return fail(`Sesi ${s} sudah ada.`);
-    const q = (v) => `'${v.replace(/'/g, "''")}'`;
     const args = ["-o", "ServerAliveInterval=30", ...extra_options.flatMap((o) => ["-o", o])];
     if (port) args.push("-p", String(port));
-    if (identity_file) args.push("-i", q(identity_file));
+    if (identity_file) args.push("-i", identity_file); // execFile, bukan shell — tidak perlu quoting
     if (jump_host) args.push("-J", jump_host);
     args.push(user ? `${user}@${host}` : host);
     const cmd = "ssh " + args.join(" ");
-    audit("tmux_ssh_connect", { session: s, cmd });
-    await ensureSession(s);
+    audit("tmux_ssh_connect", { session: s, host, user: user ?? null, port: port ?? null });
+    try {
+      await ensureSession(s);
+    } catch (e) {
+      return fail(e.message);
+    }
     await sendText(s, cmd);
     const id = randomBytes(4).toString("hex");
     const deadline = Date.now() + wait_sec * 1000;
@@ -204,11 +318,23 @@ server.registerTool(
 
 server.registerTool(
   "tmux_list_sessions",
-  { title: "List tmux sessions", description: "List tmux sessions; '*' marks MCP-managed ones.", inputSchema: {} },
+  { title: "List tmux sessions", description: "List tmux sessions; '*' marks MCP-managed ones, with idle time.", inputSchema: {} },
   async () => {
-    const r = await tmux(["list-sessions", "-F", "#{session_name}"], { allowFail: true });
-    const names = r.stdout.split("\n").map((l) => l.replace(/\r/g, "").trim()).filter(Boolean);
-    return text(names.length ? names.map((n) => (n.startsWith(PREFIX) ? "* " : "  ") + n).join("\n") : "(tidak ada sesi)");
+    const r = await tmux(["list-sessions", "-F", "#{session_name}|#{session_activity}"], { allowFail: true });
+    if (!r.stdout.trim()) return text("(tidak ada sesi)");
+    const now = Math.floor(Date.now() / 1000);
+    const lines = r.stdout
+      .split("\n")
+      .map((l) => l.replace(/\r/g, "").trim())
+      .filter(Boolean)
+      .map((l) => {
+        const [name, actStr] = l.split("|");
+        const act = parseInt(actStr ?? "0", 10);
+        const idleMin = (!isNaN(act) && act > 0) ? Math.round((now - act) / 60) : null;
+        const idleTag = idleMin !== null ? ` (idle ${idleMin}mnt)` : "";
+        return (name.startsWith(PREFIX) ? "* " : "  ") + name + idleTag;
+      });
+    return text(lines.length ? lines.join("\n") : "(tidak ada sesi)");
   }
 );
 
@@ -222,7 +348,12 @@ server.registerTool(
   async ({ session, cwd }) => {
     const s = sname(session);
     audit("tmux_new_session", { session: s, cwd });
-    const created = await ensureSession(s, cwd);
+    let created;
+    try {
+      created = await ensureSession(s, cwd);
+    } catch (e) {
+      return fail(e.message);
+    }
     return text(created ? `created: ${s}` : `exists: ${s}`);
   }
 );
@@ -238,12 +369,55 @@ server.registerTool(
     const s = sname(session);
     if (!(await hasSession(s))) return fail(`Sesi ${s} tidak ada.`);
     audit("tmux_kill_session", { session: s });
-    // psmux mengabaikan awalan '=' pada kill-session (exit 0 tapi sesi tetap hidup): coba '=' lalu nama polos, lalu VERIFIKASI.
-    for (const target of [`=${s}`, s]) {
-      await tmux(["kill-session", "-t", target], { allowFail: true });
-      if (!(await hasSession(s))) return text(`killed: ${s}`);
-    }
+    const ok = await killSessionByName(s);
+    if (ok) return text(`killed: ${s}`);
     return fail(`kill-session tidak menghapus ${s} (sesi masih ada).`);
+  }
+);
+
+server.registerTool(
+  "tmux_cleanup",
+  {
+    title: "Cleanup idle tmux sessions",
+    description:
+      "Kill all MCP-managed sessions that have been idle longer than MCP_IDLE_MINUTES (default 60 min). " +
+      "Returns a summary of killed sessions and remaining active sessions. " +
+      "Safe to run anytime; use this to reclaim resources or before hitting the session quota.",
+    inputSchema: {
+      idle_minutes: z
+        .number()
+        .int()
+        .min(0)
+        .max(10080)
+        .optional()
+        .describe("Override idle threshold for this call only (minutes). 0 = kill all MCP sessions."),
+    },
+  },
+  async ({ idle_minutes }) => {
+    const threshold = idle_minutes !== undefined ? idle_minutes : IDLE_MINUTES;
+    audit("tmux_cleanup", { threshold_minutes: threshold });
+
+    const sessions = await listMcpSessions();
+    if (!sessions.length) return text("Tidak ada sesi MCP aktif.");
+
+    const thresholdSec = threshold * 60;
+    const killed = [];
+    const kept = [];
+
+    for (const { name, activitySec } of sessions) {
+      if (thresholdSec === 0 || activitySec > thresholdSec) {
+        const ok = await killSessionByName(name);
+        killed.push(ok ? `  killed: ${name} (idle ${Math.round(activitySec / 60)} mnt)` : `  GAGAL: ${name}`);
+      } else {
+        kept.push(`  aktif:  ${name} (idle ${Math.round(activitySec / 60)} mnt)`);
+      }
+    }
+
+    const lines = [];
+    if (killed.length) lines.push(`Dihapus (${killed.length}):`, ...killed);
+    if (kept.length) lines.push(`Dipertahankan (${kept.length}):`, ...kept);
+    if (!killed.length) lines.push(`Tidak ada sesi yang idle > ${threshold} mnt. Gunakan idle_minutes=0 untuk kill semua.`);
+    return text(lines.join("\n"));
   }
 );
 
